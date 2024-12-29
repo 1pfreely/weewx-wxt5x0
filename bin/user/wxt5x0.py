@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # Copyright 2017-2024 Matthew Wall, all rights reserved
 # Distributed under terms of the GPLv3
+# Modified by: Erik Finskas OH2LAK 2024 to support TCP/IP connection via TCP serial server instead of local serial port
 """
 Collect data from Vaisala WXT510 or WXT520 station.
 
@@ -84,7 +85,7 @@ except ImportError:
         logmsg(syslog.LOG_ERR, msg)
 
 DRIVER_NAME = 'WXT5x0'
-DRIVER_VERSION = '0.7'
+DRIVER_VERSION = '0.8'
 
 MPS_PER_KPH = 0.277778
 MPS_PER_MPH = 0.44704
@@ -352,7 +353,6 @@ class Station(object):
                 loginf("unknown unit '%s' for %s" % (unit, obs))
         return value
 
-
 class StationSerial(Station):
     # ASCII over RS232, RS485, and RS422 defaults to 19200, 8, N, 1
     DEFAULT_BAUD = 19200
@@ -374,7 +374,6 @@ class StationSerial(Station):
             self.device.close()
             self.device = None
 
-
 class StationNMEA(Station):
     # RS422 NMEA defaults to 4800, 8, N, 1
     DEFAULT_BAUD = 4800
@@ -384,7 +383,6 @@ class StationNMEA(Station):
         self.terminator = b'\r\n'
         raise NotImplementedError("NMEA support not implemented")
 
-
 class StationSDI12(Station):
     # SDI12 defaults to 1200, 7, E, 1
     DEFAULT_BAUD = 1200
@@ -393,7 +391,47 @@ class StationSDI12(Station):
         super(StationSDI12, self).__init__(address, port, baud)
         self.terminator = b'!'
         raise NotImplementedError("SDI12 support not implemented")
+    
+class StationTCP(Station):
+    def __init__(self, tcp_address, tcp_port):
+        super(StationTCP, self).__init__(address=0, port=tcp_port, baud=0)  # Pass default values for address and baud
+        self.tcp_address = tcp_address  # Use the tcp_address as a string
+        self.terminator = b'\r\n'
+        self.device = None
 
+    def open(self):
+        import socket
+        logdbg("open TCP connection to %s:%s" % (self.tcp_address, self.port))
+        self.device = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.device.connect((self.tcp_address, self.port))
+
+    def close(self):
+        if self.device is not None:
+            logdbg("close TCP connection to %s:%s" % (self.tcp_address, self.port))
+            self.device.close()
+            self.device = None
+
+    def send_cmd(self, cmd):
+        cmd = b"%s%s%s" % (str(self.address).encode(), cmd, self.terminator)  # Use address as a string
+        self.device.sendall(cmd)
+
+    def readline(self):
+        buffer = b''
+        while True:
+            data = self.device.recv(1)
+            if not data:
+                break
+            buffer += data
+            if buffer.endswith(self.terminator):
+                break
+        return buffer
+
+    def get_data(self, cmd):
+        self.send_cmd(cmd)
+        line = self.readline()
+        if line:
+            line = line.replace(b'\x00', b'')  # eliminate any NULL characters
+        return line
 
 class WXT5x0ConfigurationEditor(weewx.drivers.AbstractConfEditor):
     @property
@@ -405,7 +443,7 @@ class WXT5x0ConfigurationEditor(weewx.drivers.AbstractConfEditor):
     # The station model such as WXT510 or WXT520
     model = WXT520
 
-    # The communication protocol to use, one of serial, nmea, or sdi12
+    # The communication protocol to use, one of serial, nmea, sdi12 or tcp
     protocol = serial
 
     # The port to which the station is connected
@@ -414,28 +452,51 @@ class WXT5x0ConfigurationEditor(weewx.drivers.AbstractConfEditor):
     # The device address
     address = 0
 
+    # The TCP address of the serial port server (if using TCP)
+    tcp_address = localhost
+
+    # The TCP port of the serial port server (if using TCP)
+    # Default is 5000
+    tcp_port = 5000
+
     # The driver to use
     driver = user.wxt5x0
 """
 
     def prompt_for_settings(self):
-        print("Specify the model")
-        model = self._prompt('model', 'WXT520')
-        print("Specify the protocol (serial, nmea, or sdi12)")
-        protocol = self._prompt('protocol', 'serial', ['serial', 'nmea', 'sdi12'])
-        print("Specify the serial port on which the station is connected, for")
-        print("example /dev/ttyUSB0 or /dev/ttyS0.")
-        port = self._prompt('port', '/dev/ttyUSB0')
-        print("Specify the device address")
-        address = self._prompt('address', 0)
-        return {'protocol': protocol, 'port': port, 'address': address}
-
+        print("Specify the model (WXT510 or WXT520)")
+        model = self._prompt('model', 'WXT520', ['WXT510', 'WXT520'])
+        
+        print("Specify the protocol (serial, nmea, sdi12 or tcp)")
+        protocol = self._prompt('protocol', 'serial', ['serial', 'nmea', 'sdi12', 'tcp'])
+        
+        if protocol == 'tcp':
+            print("Specify the TCP address of the serial port server")
+            tcp_address = self._prompt('tcp_address', 'localhost')
+            
+            print("Specify the TCP port of the serial port server")
+            tcp_port = self._prompt('tcp_port', 5000)
+            
+            print("Specify the device address")
+            address = self._prompt('address', 0)
+            
+            return {'model': model, 'protocol': protocol, 'tcp_address': tcp_address, 'tcp_port': tcp_port, 'address': address}
+        
+        else:
+            print("Specify the serial port on which the station is connected, for example /dev/ttyUSB0 or /dev/ttyS0.")
+            port = self._prompt('port', '/dev/ttyUSB0')
+            
+            print("Specify the device address")
+            address = self._prompt('address', 0)
+            
+            return {'model': model, 'protocol': protocol, 'port': port, 'address': address}
 
 class WXT5x0Driver(weewx.drivers.AbstractDevice):
     STATION = {
         'sdi12': StationSDI12,
         'nmea': StationNMEA,
         'serial': StationSerial,
+        'tcp': StationTCP,
     }
     DEFAULT_PORT = '/dev/ttyUSB0'
 
@@ -456,7 +517,7 @@ class WXT5x0Driver(weewx.drivers.AbstractDevice):
         'heatingVoltage': 'heating_voltage',
         'supplyVoltage': 'supply_voltage',
         'referenceVoltage': 'reference_voltage',
-        }
+    }
 
     def __init__(self, **stn_dict):
         loginf('driver version is %s' % DRIVER_VERSION)
@@ -469,11 +530,16 @@ class WXT5x0Driver(weewx.drivers.AbstractDevice):
         protocol = stn_dict.get('protocol', 'serial').lower()
         if protocol not in WXT5x0Driver.STATION:
             raise ValueError("unknown protocol '%s'" % protocol)
-        baud = WXT5x0Driver.STATION[protocol].DEFAULT_BAUD
-        baud = int(stn_dict.get('baud', baud))
         port = stn_dict.get('port', WXT5x0Driver.DEFAULT_PORT)
+        tcp_address = stn_dict.get('tcp_address', 'localhost')
+        tcp_port = int(stn_dict.get('tcp_port', 5000))
         self.last_rain_total = None
-        self._station = WXT5x0Driver.STATION.get(protocol)(address, port, baud)
+        if protocol == 'tcp':
+            self._station = WXT5x0Driver.STATION.get(protocol)(tcp_address, tcp_port)
+        else:
+            baud = WXT5x0Driver.STATION[protocol].DEFAULT_BAUD
+            baud = int(stn_dict.get('baud', baud))
+            self._station = WXT5x0Driver.STATION.get(protocol)(address, port, baud)
         self._station.open()
 
     def closePort(self):
@@ -482,7 +548,7 @@ class WXT5x0Driver(weewx.drivers.AbstractDevice):
     @property
     def hardware_name(self):
         return self._model
-                    
+
     def genLoopPackets(self):
         while True:
             for cnt in range(self._max_tries):
@@ -557,7 +623,7 @@ if __name__ == '__main__':
     parser.add_option('--debug', action='store_true',
                       help='display diagnostic information while running')
     parser.add_option('--protocol',
-                      help='serial, nmea, or sdi12', default='serial')
+                      help='serial, nmea, sdi12, or tcp', default='serial')
     parser.add_option('--port',
                       help='serial port to which the station is connected',
                       default=WXT5x0Driver.DEFAULT_PORT)
@@ -565,6 +631,10 @@ if __name__ == '__main__':
                       help='baud rate', default=19200)
     parser.add_option('--address', type=int,
                       help='device address', default=0)
+    parser.add_option('--tcp_address',
+                      help='TCP address', default='localhost')
+    parser.add_option('--tcp_port', type=int,
+                      help='TCP port', default=5000)
     parser.add_option('--poll-interval', metavar='POLL', type=int,
                       help='poll interval, in seconds', default=3)
     parser.add_option('--get-wind',
@@ -583,7 +653,47 @@ if __name__ == '__main__':
 
     if options.version:
         print("%s driver version %s" % (DRIVER_NAME, DRIVER_VERSION))
-        exit(1)
+    elif options.protocol == 'tcp':
+        driver = WXT5x0Driver(model='WXT520',
+                              protocol=options.protocol,
+                              tcp_address=options.tcp_address,
+                              tcp_port=options.tcp_port,
+                              poll_interval=options.poll_interval,
+                              address=options.address,
+                              max_tries=3,
+                              retry_wait=10,
+                              timeout=5)
+    else:
+        driver = WXT5x0Driver(model='WXT520',
+                              protocol=options.protocol,
+                              port=options.port,
+                              address=options.address,
+                              poll_interval=options.poll_interval,
+                              max_tries=3,
+                              retry_wait=10,
+                              timeout=5,
+                              baudrate=options.baud)
+    driver._station.open()
+    try:
+        if options.get_wind:
+            print(driver.get_wind())
+        elif options.get_pth:
+            print(driver.get_pth())
+        elif options.get_precip:
+            print(driver.get_precip())
+        elif options.get_supervisor:
+            print(driver.get_supervisor())
+        elif options.get_composite:
+            print(driver.get_composite())
+        elif options.test_crc:
+            print(Station.calc_crc(options.test_crc))
+        else:
+            for packet in driver.genLoopPackets():
+                print(packet)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        driver.closePort()
 
     if options.debug:
         syslog.setlogmask(syslog.LOG_UPTO(syslog.LOG_DEBUG))
@@ -592,32 +702,24 @@ if __name__ == '__main__':
         print("string: '%s'" % options.test_crc)
         print("crc: '%s'" % Station.calc_crc(options.test_crc))
         exit(0)
-
-    if options.protocol == 'serial':
-        cls = StationSerial
-    elif options.protocol == 'nmea':
-        cls = StationNMEA
-    elif options.protocol == 'sdi12':
-        cls = StationSDI12
-    else:
-        print("unknown protocol '%s'" % options.protocol)
-        exit(1)
-
-    with cls(options.address, options.port, options.baud) as s:
-        if options.get_wind:
-            print("%s" % s.get_wind().strip())
-        elif options.get_pth:
-            print("%s" % s.get_pth().strip())
+    driver._station.open()
+    try:
+        if options.get_pth:
+            print(driver._station.get_pth().strip())
         elif options.get_precip:
-            print("%s" % s.get_precipitation().strip())
+            print(driver._station.get_precip().strip())
         elif options.get_supervisor:
-            print("%s" % s.get_supervisor().strip())
+            print(driver._station.get_supervisor().strip())
         elif options.get_composite:
-            print("%s" % s.get_composite().strip())
+            print(driver._station.get_composite().strip())
         else:
             while True:
-                data = s.get_composite().strip()
+                data = driver._station.get_composite().strip()
                 print("%s %s" % (int(time.time()), data))
                 parsed = Station.parse(data)
                 print("%s" % parsed)
                 time.sleep(options.poll_interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        driver.closePort()
